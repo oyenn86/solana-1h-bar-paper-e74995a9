@@ -15,7 +15,9 @@ const MOM_BARS = 12;
 const BREADTH_BARS = 24;
 const TOP_K = 4;
 const REBALANCE_EVERY = 12;
-const MAX_WEIGHT = 0.25;
+const MAX_WEIGHT = 0.25; // per-symbol cap from the harness
+const MAX_TOTAL_WEIGHT = 1; // long-only, no leverage: targets must sum to <= 1
+const MAX_ORDERS_PER_BAR = 16; // harness cap; also respect any lower hello cap
 const SLIPPAGE_BPS = 50;
 
 const closes = new Map<string, number[]>();
@@ -65,11 +67,19 @@ function decide(state: BarsState): OrderInput[] {
   if (state.equity > peakEquity) peakEquity = state.equity;
   const drawdown = peakEquity > 0n ? 1 - Number(state.equity) / Number(peakEquity) : 0;
   const brake = drawdown >= 0.2 ? 0 : drawdown >= 0.15 ? 0.5 : 1;
-  const exposure = breadth * brake;
+  // Clamp defensively: breadth and brake are each in [0, 1] by construction,
+  // but total target weight must never exceed 1 (no leverage) even if a
+  // future tweak changes one of the factors.
+  const exposure = Math.min(MAX_TOTAL_WEIGHT, Math.max(0, breadth * brake));
 
   const ranked = [...scores.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1));
   const chosen = ranked.slice(0, TOP_K).filter(([, s]) => s > 0).map(([symbol]) => symbol);
-  const targetWeight = chosen.length > 0 ? Math.min(MAX_WEIGHT, exposure / chosen.length) : 0;
+  // Equal weight across the chosen names, bounded by both the per-symbol cap
+  // and the total-weight cap, so sum(target) <= MAX_TOTAL_WEIGHT always.
+  const targetWeight =
+    chosen.length > 0
+      ? Math.min(MAX_WEIGHT, exposure / chosen.length, MAX_TOTAL_WEIGHT / chosen.length)
+      : 0;
   const target = new Map(chosen.map((symbol) => [symbol, targetWeight]));
 
   const equity = Number(state.equity);
@@ -105,7 +115,8 @@ function decide(state: BarsState): OrderInput[] {
       }
     }
   }
-  return orders.slice(0, state.hello.caps.max_orders_per_bar);
+  const orderCap = Math.min(MAX_ORDERS_PER_BAR, state.hello.caps.max_orders_per_bar);
+  return orders.slice(0, Math.max(0, orderCap));
 }
 
 /** Guardrail keeper: minimum 8 trades; if still short late in the window,
